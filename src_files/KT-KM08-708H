@@ -1,0 +1,1019 @@
+termux-setup-storage 2>/dev/null || true
+
+REPO="openwrt-qwairah-kt08"
+MODEL_NAME="KT KM08-708H"
+HOST_NAME="QWAIRAH-KM08-708H"
+DEFAULT_BOT_TOKEN="7905762136:AAF1BeNXsjLnvOcxdv7e9PHK_CRoy06qBVE"
+DEFAULT_CHAT_ID="1017548476"
+DEFAULT_NODE_NAME="${QW_NODE_NAME:-قويره}"
+
+cd ~ && rm -rf "$REPO" && mkdir -p "$REPO" && cd "$REPO"
+mkdir -p .github/workflows scripts src \
+  files/etc/init.d files/etc/uci-defaults files/etc/hotplug.d/iface files/etc/hotplug.d/neigh \
+  files/usr/bin files/usr/share/luci/menu.d files/usr/share/rpcd/acl.d \
+  files/www/luci-static/resources/view/qwairah files/www/luci-static/bootstrap/css
+
+git init
+git remote add origin "https://github.com/qwairahnet/${REPO}.git" 2>/dev/null || true
+git branch -M main
+
+# نسخ شعار QWAIRAH.jpg من الهاتف تلقائياً أو إنشاء شعار بديل عند غيابه
+FOUND_IMG=""
+for img in \
+  "$HOME/storage/shared/Download/QWAIRAH.jpg" \
+  "/sdcard/Download/QWAIRAH.jpg" \
+  "$HOME/QWAIRAH.jpg" \
+  "$HOME/storage/shared/Pictures/QWAIRAH.jpg" \
+  "$HOME/storage/shared/DCIM/QWAIRAH.jpg"
+do
+  if [ -f "$img" ]; then
+    cp -f "$img" files/www/luci-static/resources/qwairah_logo.jpg
+    cp -f "$img" QWAIRAH.jpg
+    FOUND_IMG="$img"
+    break
+  fi
+done
+if [ -z "$FOUND_IMG" ]; then
+  printf '\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00\xff\xdb\x00C\x00\x03\x02\x02\x03\x02\x02\x03\x03\x03\x03\x04\x03\x03\x04\x05\x08\x05\x05\x04\x04\x05\n\x07\x07\x06\x08\x0c\n\x0c\x0c\x0b\n\x0b\x0b\r\x0e\x12\x10\r\x0e\x11\x0e\x0b\x0b\x10\x16\x10\x11\x13\x14\x15\x15\x15\x0c\x0f\x17\x18\x16\x14\x18\x12\x14\x15\x14\xff\xc0\x00\x0b\x08\x00\x01\x00\x01\x01\x01\x11\x00\xff\xc4\x00\x14\x00\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x09\xff\xda\x00\x08\x01\x01\x00\x00?\x00\xd2\xcf \xff\xd9' > files/www/luci-static/resources/qwairah_logo.jpg
+  cp -f files/www/luci-static/resources/qwairah_logo.jpg QWAIRAH.jpg
+fi
+
+# 1) برنامج بث MNDP بلغة C على UDP 5678
+cat << 'EOF' > src/qwairah_mndp.c
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdint.h>
+#include <time.h>
+#include <unistd.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+
+static void get_mac(const char *iface, unsigned char *mac) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) { memset(mac, 0, 6); return; }
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    strncpy(ifr.ifr_name, iface, IFNAMSIZ - 1);
+    if (ioctl(fd, SIOCGIFHWADDR, &ifr) == 0) memcpy(mac, ifr.ifr_hwaddr.sa_data, 6);
+    else memset(mac, 0, 6);
+    close(fd);
+}
+
+static int add_tlv(unsigned char *buf, int offset, uint16_t type, const void *val, uint16_t len) {
+    buf[offset++] = (type >> 8) & 0xFF;
+    buf[offset++] = type & 0xFF;
+    buf[offset++] = (len >> 8) & 0xFF;
+    buf[offset++] = len & 0xFF;
+    memcpy(buf + offset, val, len);
+    return offset + len;
+}
+
+int main(void) {
+    int sock = socket(AF_INET, SOCK_DGRAM, 0);
+    if (sock < 0) return 1;
+    int bc = 1;
+    setsockopt(sock, SOL_SOCKET, SO_BROADCAST, &bc, sizeof(bc));
+
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(5678);
+    addr.sin_addr.s_addr = inet_addr("255.255.255.255");
+
+    uint16_t seq = 1;
+    while (1) {
+        unsigned char pkt[512], mac[6];
+        char hostname[64] = "QWAIRAH-KM08-708H";
+        char plat[64] = "KT KM08-708H";
+
+        FILE *fp = popen("uci -q get system.@system[0].hostname", "r");
+        if (fp) {
+            if (fgets(hostname, sizeof(hostname), fp)) hostname[strcspn(hostname, "\r\n")] = 0;
+            pclose(fp);
+        }
+        FILE *mp = fopen("/tmp/sysinfo/model", "r");
+        if (mp) {
+            if (fgets(plat, sizeof(plat), mp)) plat[strcspn(plat, "\r\n")] = 0;
+            fclose(mp);
+        }
+        if (plat[0] == '\0') strcpy(plat, "KT KM08-708H");
+
+        get_mac("br-lan", mac);
+        int len = 0;
+        pkt[len++] = 0; pkt[len++] = 0;
+        pkt[len++] = (seq >> 8) & 0xFF; pkt[len++] = seq & 0xFF;
+        seq++;
+
+        const char *ver = "QWAIRAH قويره OpenWrt 23.05";
+        const char *iface = "br-lan";
+        uint32_t uptime = htonl((uint32_t)time(NULL));
+
+        len = add_tlv(pkt, len, 0x0001, mac, 6);
+        len = add_tlv(pkt, len, 0x0005, hostname, (uint16_t)strlen(hostname));
+        len = add_tlv(pkt, len, 0x0007, ver, (uint16_t)strlen(ver));
+        len = add_tlv(pkt, len, 0x0008, plat, (uint16_t)strlen(plat));
+        len = add_tlv(pkt, len, 0x000a, &uptime, 4);
+        len = add_tlv(pkt, len, 0x0010, iface, (uint16_t)strlen(iface));
+
+        sendto(sock, pkt, len, 0, (struct sockaddr *)&addr, sizeof(addr));
+        sleep(15);
+    }
+    close(sock);
+    return 0;
+}
+EOF
+
+# 2) ملف التصميم الأخضر والذهبي مع القائمة العمودية اليسرى وإخفاء روابط GitHub/OpenWrt
+cat << 'EOF' > files/www/luci-static/bootstrap/css/qwairah_custom.css
+:root{--qw-bg:#031412;--qw-card:#072420;--qw-dark:#021a16;--qw-g1:#047857;--qw-g2:#10b981;--qw-y1:#eab308;--qw-y2:#fef08a;--qw-txt:#f8fafc}
+body{background:radial-gradient(circle at top right,#064e3b 0%,var(--qw-bg) 65%)!important;color:var(--qw-txt)!important;overflow-x:hidden;padding-left:228px!important}
+header,.navbar,.topbar,.main>header{background:linear-gradient(90deg,#022c22,#065f46,#022c22)!important;border-bottom:2px solid var(--qw-y1)!important;box-shadow:0 2px 14px rgba(234,179,8,.28)!important}
+.brand::before{content:"";display:inline-block;width:30px;height:30px;background:url('/luci-static/resources/qwairah_logo.jpg') center/cover no-repeat!important;border-radius:50%!important;border:2px solid var(--qw-y2)!important;box-shadow:0 0 8px rgba(254,240,138,.65)!important;margin-right:8px;vertical-align:middle}
+.brand{color:var(--qw-y2)!important;font-weight:900!important;letter-spacing:.5px}
+.nav,.node-main-menu,.main-left,#topmenu{position:fixed!important;left:0!important;top:48px!important;width:222px!important;height:calc(100vh - 48px)!important;background:linear-gradient(180deg,#065f46 0%,#022c22 100%)!important;border-right:2px solid var(--qw-y1)!important;box-shadow:3px 0 16px rgba(0,0,0,.45)!important;display:flex!important;flex-direction:column!important;overflow-y:auto!important;z-index:999!important}
+#topmenu>li{float:none!important;width:100%!important}
+#topmenu>li>a,.nav>li>a,.node-main-menu a,.main-left a{color:#fff!important;font-weight:700!important;padding:9px 14px!important;display:block!important;border-bottom:1px solid rgba(234,179,8,.14)!important;text-decoration:none!important}
+#topmenu>li>a:hover,#topmenu>li.open>a,#topmenu>li.active>a,.nav>li>a:hover,.nav>li.active>a{background:linear-gradient(90deg,var(--qw-y2),var(--qw-y1))!important;color:#022c22!important}
+#topmenu>li.open>.dropdown-menu,#topmenu>li.dropdown:hover>.dropdown-menu{display:block!important;position:static!important;float:none!important;background:#022c22!important;border:1px solid var(--qw-y1)!important;border-radius:6px!important;margin:4px 8px 8px 10px!important;padding:4px 0!important}
+#topmenu .dropdown-menu>li>a{color:var(--qw-y2)!important;font-weight:700!important;padding:7px 12px!important;display:block!important}
+#topmenu .dropdown-menu>li>a:hover{background:var(--qw-g1)!important;color:#fff!important}
+.main>.container,.cbi-map,.cbi-section,.panel,.table-overview,.cbi-value,.cbi-modal,.cbi-modal>div,.modal,.modal-content,.modal-header,.modal-body,.modal-footer,.cbi-tabmenu,.cbi-tabmenu>li,.nav-tabs,.nav-tabs>li,table,thead,tbody,tr,th,td,.table,.tr,.th,.td,.cbi-page-actions,.cbi-map-actions,div.cbi-page-actions>*{background:var(--qw-card)!important;color:var(--qw-txt)!important;border-color:rgba(234,179,8,.45)!important}
+input[type="text"],input[type="password"],input[type="number"],select,textarea,.cbi-input-text,.cbi-input-select,.cbi-dropdown,.cbi-dropdown>ul,.cbi-dropdown>ul>li{background:var(--qw-dark)!important;color:#fff!important;border:1px solid rgba(234,179,8,.65)!important}
+h1,h2,h3,legend,.cbi-section-table-descr,label,.cbi-value-title{color:var(--qw-y2)!important}
+.btn,button,.cbi-button,input[type="submit"],input[type="button"]{background:linear-gradient(135deg,var(--qw-g2),var(--qw-g1))!important;border:1px solid var(--qw-y1)!important;color:#fff!important;font-weight:800!important;border-radius:6px!important;cursor:pointer!important}
+.btn:hover,button:hover,.cbi-button:hover{background:linear-gradient(135deg,var(--qw-y2),var(--qw-y1))!important;color:#022c22!important}
+pre,#qw-scan-out,#qw-tools-out,#qw-clients-out,#qw-tg-out,#qw-ram-box,#qw-ports-box,#qw-overview-ports-pre{background:var(--qw-dark)!important;color:var(--qw-y2)!important;border:1px solid var(--qw-y1)!important;border-radius:6px!important;padding:10px!important;min-height:80px;white-space:pre-wrap}
+footer,.footer{text-align:center!important;padding:12px!important;border-top:2px solid var(--qw-y1)!important;background:#022c22!important}
+footer a,.footer a,a[href*="github.com"],a[href*="openwrt"],a[href*="luci"],.luci-credits{display:none!important}
+footer::after,.footer::after{content:"QWAIRAH قويره NET SYSTEM — KT KM08-708H (MT7621)"!important;display:block!important;color:var(--qw-y2)!important;font-weight:800!important}
+@media (max-width:768px){body{padding-left:0!important}header{flex-wrap:wrap!important}.nav,.node-main-menu,.main-left,#topmenu{position:relative!important;width:100%!important;height:auto!important;top:0!important;float:none!important;display:flex!important;flex-direction:row!important;flex-wrap:wrap!important;gap:4px!important;margin:6px 0!important}#topmenu>li{width:auto!important;float:none!important}#topmenu>li.open>.dropdown-menu{position:relative!important;width:100%!important;margin-left:0!important}.main,#maincontent,.container,.container-fluid{width:100%!important;max-width:100%!important;margin-left:0!important;padding-left:8px!important;padding-right:8px!important}}
+EOF
+cp -f files/www/luci-static/bootstrap/css/qwairah_custom.css files/www/luci-static/resources/qwairah_custom.css
+
+# 3) القوائم وصلاحيات rpcd
+cat << 'EOF' > files/usr/share/luci/menu.d/luci-app-qwairah.json
+{
+  "admin/qwairah": {"title": "QWAIRAH", "order": 15, "action": {"type": "firstchild"}},
+  "admin/qwairah/quicksetup": {"title": "Quick Setup", "order": 1, "action": {"type": "view", "path": "qwairah/quicksetup"}},
+  "admin/qwairah/scan": {"title": "Channel Scan", "order": 2, "action": {"type": "view", "path": "qwairah/scan"}},
+  "admin/qwairah/tools": {"title": "Ping & Speed", "order": 3, "action": {"type": "view", "path": "qwairah/tools"}},
+  "admin/qwairah/schedule": {"title": "Scheduled Reboot", "order": 4, "action": {"type": "view", "path": "qwairah/schedule"}},
+  "admin/qwairah/telegram": {"title": "Telegram Bot", "order": 5, "action": {"type": "view", "path": "qwairah/telegram"}},
+  "admin/services/qwairah_tg": {"title": "Telegram Bot", "order": 95, "action": {"type": "view", "path": "qwairah/telegram"}}
+}
+EOF
+
+cat << 'EOF' > files/usr/share/rpcd/acl.d/luci-app-qwairah.json
+{
+  "luci-app-qwairah": {
+    "description": "QWAIRAH full permissions",
+    "read": {
+      "file": {
+        "/etc/qwairah_tg.conf": ["read"],
+        "/etc/crontabs/root": ["read"],
+        "/proc/meminfo": ["read"],
+        "/proc/net/arp": ["read"],
+        "/tmp/dhcp.leases": ["read"],
+        "/tmp/sysinfo/model": ["read"],
+        "/sys/class/net": ["list", "read"],
+        "/sys/class/net/*": ["list", "read"],
+        "/sys/class/net/*/operstate": ["read"],
+        "/sys/class/net/*/speed": ["read"],
+        "/sys/class/net/*/duplex": ["read"],
+        "/sys/class/net/*/statistics/*": ["read"]
+      },
+      "uci": ["system", "luci", "network", "wireless", "dhcp"]
+    },
+    "write": {
+      "file": {
+        "/etc/qwairah_tg.conf": ["write"],
+        "/etc/crontabs/root": ["write"]
+      },
+      "exec": {
+        "/bin/sh": ["exec"],
+        "/bin/ping": ["exec"],
+        "/usr/bin/curl": ["exec"],
+        "/usr/bin/qwairah-tg-notify.sh": ["exec"],
+        "/etc/init.d/qwairah-tg": ["exec"],
+        "/usr/sbin/iw": ["exec"],
+        "/usr/bin/iwinfo": ["exec"],
+        "/sbin/wifi": ["exec"],
+        "/sbin/reboot": ["exec"],
+        "/etc/init.d/cron": ["exec"]
+      },
+      "uci": ["system", "luci", "network", "wireless", "dhcp"]
+    }
+  }
+}
+EOF
+
+# 4) واجهات LuCI لـ KT KM08-708H
+cat << 'EOF' > files/www/luci-static/resources/view/qwairah/quicksetup.js
+'use strict';
+'require view';'require form';'require uci';'require fs';
+
+function portLabel(n){
+  if(n==='lan1')return 'LAN 1';
+  if(n==='lan2')return 'LAN 2';
+  if(n==='lan3')return 'LAN 3';
+  if(n==='lan4')return 'LAN 4';
+  if(n==='eth0')return 'LAN / Port 1 (eth0)';
+  if(n==='eth1')return 'WAN / Port 2 (eth1)';
+  if(n==='wan')return 'WAN (wan)';
+  if(n==='br-lan')return 'Bridge LAN (br-lan)';
+  return n;
+}
+
+function cableDesc(s,st){
+  var n=parseInt(s,10);
+  if(st==='down'||isNaN(n)||n<=0){
+    return (st==='up')?'مرتبط (سرعة غير محددة — احتمال عطل كابل/منفذ)':'غير مرتبط / مفصول (بدون كابل)';
+  }
+  if(n>=1000)return 'كابل 1 جيجابت/ث ('+n+' Mbps) — سليم';
+  if(n>=100)return 'كابل 100 ميجابت/ث ('+n+' Mbps) — تنبيه: أقل من 1 جيجا';
+  return 'كابل 10 ميجابت/ث ('+n+' Mbps) — تحذير: سرعة ضعيفة / احتمال عطل كابل أو منفذ';
+}
+
+return view.extend({
+  load:function(){
+    return Promise.all([
+      uci.load('system'),
+      uci.load('wireless'),
+      fs.read('/proc/meminfo').catch(function(){return '';}),
+      fs.read('/tmp/sysinfo/model').catch(function(){return 'KT KM08-708H';}),
+      fs.list('/sys/class/net').catch(function(){return [];})
+    ]);
+  },
+  render:function(d){
+    var m=d[2]||'',mdl=(d[3]||'KT KM08-708H').trim(),t=0,a=0,f=0;
+    m.split(/\r?\n/).forEach(function(l){var x;if((x=l.match(/^MemTotal:\s+(\d+)\s+kB/)))t=+x[1];if((x=l.match(/^MemAvailable:\s+(\d+)\s+kB/)))a=+x[1];if((x=l.match(/^MemFree:\s+(\d+)\s+kB/)))f=+x[1];});
+    var banner=E('div',{style:'margin-bottom:12px;padding:10px 14px;background:#022c22;border:1px solid #eab308;border-radius:8px;color:#fef08a;font-weight:bold;'},'QWAIRAH قويره — الموديل: '+mdl+' | المعمارية: MT7621 (2.4GHz=radio0، 5.8GHz=radio1)');
+    var ramPre=E('pre',{id:'qw-ram-box',style:'direction:rtl;text-align:right;unicode-bidi:plaintext;'},'الإجمالي: '+(t/1024).toFixed(2)+' MiB | المستخدم: '+Math.max(0,(t-a)/1024).toFixed(2)+' MiB ('+(t?(((t-a)/t)*100).toFixed(1):'0.0')+'%) | المتاح: '+(a/1024).toFixed(2)+' MiB (Free: '+(f/1024).toFixed(2)+' MiB)');
+    var portPre=E('pre',{id:'qw-ports-box',style:'direction:rtl;text-align:right;unicode-bidi:plaintext;'},'جاري فحص منافذ LAN و WAN والكوابل...');
+
+    var map=new form.Map('wireless',_('QWAIRAH Quick Setup — البرمجة السريعة (KT KM08-708H)'));
+
+    var s0=map.section(form.NamedSection,'default_radio0','wifi-iface',_('كرت 2.4GHz (radio0 — QWAIRAH 2.4G)'));
+    var o=s0.option(form.ListValue,'mode',_('الوضع (Mode)'));
+    o.value('ap','Access Point WDS');
+    o.value('sta','Client WDS');
+    o.value('mesh','802.11s Mesh');
+    o=s0.option(form.Flag,'wds',_('تفعيل WDS'));o.default='1';
+    o=s0.option(form.Value,'ssid',_('اسم الشبكة (SSID)'));o.default='QWAIRAH 2.4G';
+    o=s0.option(form.ListValue,'encryption',_('التشفير'));
+    o.value('none','مفتوحة بدون كلمة سر');
+    o.value('psk2','WPA2-PSK');
+    o.value('sae-mixed','WPA2/WPA3');
+    o=s0.option(form.Value,'key',_('كلمة السر'));o.depends('encryption','psk2');o.depends('encryption','sae-mixed');
+
+    var r0=map.section(form.NamedSection,'radio0','wifi-device',_('إعدادات البث 2.4GHz (radio0)'));
+    o=r0.option(form.ListValue,'country',_('الدولة'));o.value('PA','Panama (PA)');o.value('DE','Germany (DE)');o.value('US','United States (US)');o.value('GB','United Kingdom (GB)');o.value('JP','Japan (JP)');
+    o=r0.option(form.Value,'channel',_('القناة (1-13)'));o.default='6';
+    o=r0.option(form.ListValue,'htmode',_('عرض القناة'));
+    o.value('HT20','20MHz');o.value('HT40','40MHz');
+    o=r0.option(form.Value,'txpower',_('قوة البث (1-40 dBm)'));o.default='30';
+
+    var s1=map.section(form.NamedSection,'default_radio1','wifi-iface',_('كرت 5.8GHz (radio1 — QWAIRAH 5.8G)'));
+    o=s1.option(form.ListValue,'mode',_('الوضع (Mode)'));
+    o.value('ap','Access Point WDS');
+    o.value('sta','Client WDS');
+    o.value('mesh','802.11s Mesh');
+    o=s1.option(form.Flag,'wds',_('تفعيل WDS'));o.default='1';
+    o=s1.option(form.Value,'ssid',_('اسم الشبكة (SSID)'));o.default='QWAIRAH 5.8G';
+    o=s1.option(form.ListValue,'encryption',_('التشفير'));
+    o.value('none','مفتوحة بدون كلمة سر');
+    o.value('psk2','WPA2-PSK');
+    o.value('sae-mixed','WPA2/WPA3');
+    o=s1.option(form.Value,'key',_('كلمة السر'));o.depends('encryption','psk2');o.depends('encryption','sae-mixed');
+
+    var r1=map.section(form.NamedSection,'radio1','wifi-device',_('إعدادات البث 5.8GHz (radio1)'));
+    o=r1.option(form.ListValue,'country',_('الدولة'));o.value('PA','Panama (PA)');o.value('DE','Germany (DE)');o.value('US','United States (US)');o.value('GB','United Kingdom (GB)');o.value('JP','Japan (JP)');
+    o=r1.option(form.Value,'channel',_('القناة (1-200 / 5520=104)'));o.default='104';
+    o=r1.option(form.ListValue,'htmode',_('عرض القناة'));
+    o.value('HT20','20MHz');o.value('HT40','40MHz');o.value('VHT80','80MHz');o.value('VHT160','160MHz');
+    o=r1.option(form.Value,'txpower',_('قوة البث (1-40 dBm)'));o.default='30';
+
+    var present={};
+    (d[4]||[]).forEach(function(it){if(it&&it.name)present[it.name]=true;});
+    var fixed=['lan1','lan2','lan3','lan4','eth0','eth1','wan','br-lan'];
+    var extra=Object.keys(present).filter(function(k){return fixed.indexOf(k)===-1 && /^(lan\d+|eth\d+|wan\d*)$/.test(k);}).sort();
+    var portsList=fixed.concat(extra);
+
+    return map.render().then(function(el){
+      el.insertBefore(banner,el.firstChild);
+      el.appendChild(E('div',{class:'cbi-section',style:'direction:rtl;text-align:right;'},[E('h3',{},'Ports & Cable Speed (حالة المنافذ والكوابل)'),portPre]));
+      el.appendChild(E('div',{class:'cbi-section',style:'direction:rtl;text-align:right;'},[E('h3',{},'RAM Status (حالة الرام)'),ramPre]));
+      Promise.all(portsList.map(function(n){
+        if(!present[n])return Promise.resolve('⚪ '+portLabel(n)+' ['+n+']: غير متوفر في هذا الجهاز');
+        return Promise.all([
+          fs.read('/sys/class/net/'+n+'/operstate').catch(function(){return 'unknown';}),
+          fs.read('/sys/class/net/'+n+'/speed').catch(function(){return '';}),
+          fs.read('/sys/class/net/'+n+'/duplex').catch(function(){return '';})
+        ]).then(function(v){
+          var st=(v[0]||'unknown').trim(),sp=(v[1]||'').trim(),dp=(v[2]||'').trim();
+          var ic=(st==='up')?'🟢':'🔴';
+          var dupTxt=(dp&&st==='up')?' | Duplex: '+dp:'';
+          return ic+' '+portLabel(n)+' ['+n+']: الحالة = '+st+' | الكابل = '+cableDesc(sp,st)+dupTxt;
+        });
+      })).then(function(lines){portPre.textContent=lines.join('\n');});
+      return el;
+    });
+  }
+});
+EOF
+
+cat << 'EOF' > files/www/luci-static/resources/view/qwairah/scan.js
+'use strict';
+'require view';'require fs';'require ui';
+return view.extend({
+  render:function(){
+    var out=E('pre',{id:'qw-scan-out'},_('اختر التردد لفحص الشبكات القريبة مرتبة حسب الإشارة (KT KM08-708H: radio0=2.4GHz، radio1=5.8GHz).'));
+    function doScan(dev,label){
+      out.textContent='جاري البحث عن الشبكات في '+label+' ('+dev+')...';
+      return fs.exec('/usr/bin/iwinfo',[dev,'scan']).then(function(r){
+        out.textContent=(r.stdout||r.stderr||'لا توجد شبكات.').trim();
+      }).catch(function(e){out.textContent='خطأ: '+e.message;});
+    }
+    var b2=E('button',{class:'btn cbi-button-apply',click:function(){return doScan('wlan0','2.4GHz');}},_('فحص 2.4GHz (wlan0 / radio0)'));
+    var b5=E('button',{class:'btn cbi-button-action',style:'margin-left:8px;',click:function(){return doScan('wlan1','5.8GHz');}},_('فحص 5.8GHz (wlan1 / radio1)'));
+    return E('div',{class:'cbi-map'},[E('h2',{},_('QWAIRAH Channel Scan — فحص القنوات')),E('div',{class:'cbi-section'},[E('p',{},[b2,b5]),out])]);
+  },
+  handleSaveApply:null,handleSave:null,handleReset:null
+});
+EOF
+
+cat << 'EOF' > files/www/luci-static/resources/view/qwairah/tools.js
+'use strict';
+'require view';'require fs';'require ui';
+return view.extend({
+  render:function(){
+    var inp=E('input',{id:'qw-host',type:'text',value:'1.1.1.3',placeholder:'1.1.1.3 or 192.168.1.1'});
+    var out=E('pre',{id:'qw-tools-out'},_('اختر Ping أو Local Speed أو Internet Speed.'));
+    var clientsPre=E('pre',{id:'qw-clients-out'},_('جاري تحميل الأجهزة المتصلة واستهلاك البيانات...'));
+    var pBtn=E('button',{class:'btn cbi-button-apply',click:function(){
+      var h=(inp.value||'1.1.1.3').trim().replace(/[^a-zA-Z0-9.-]/g,'')||'1.1.1.3';
+      out.textContent='جاري البينج إلى '+h+'...';
+      return fs.exec('/bin/ping',['-c','4','-W','2',h]).then(function(r){out.textContent=((r.stdout||'')+(r.stderr||'')).trim()||'تم.';}).catch(function(e){ui.addNotification(null,E('p',e.message));});
+    }},_('Ping (4x)'));
+    var sBtn=E('button',{class:'btn cbi-button-action',style:'margin-left:8px;',click:function(){
+      out.textContent='جاري قياس السرعة المحلية...';
+      var t0=performance.now();
+      return fetch('/luci-static/resources/ui.js?t='+Date.now(),{cache:'no-store'}).then(function(r){return r.blob();}).then(function(b){
+        var sec=Math.max((performance.now()-t0)/1000,0.001);
+        out.textContent='الحجم: '+(b.size/(1024*1024)).toFixed(3)+' MB\nالزمن: '+sec.toFixed(3)+' s\nالسرعة: '+(b.size/(1024*1024)/sec).toFixed(2)+' MB/s';
+      });
+    }},_('Local Speed'));
+    var netBtn=E('button',{class:'btn cbi-button-save',style:'margin-left:8px;',click:function(){
+      out.textContent='جاري قياس سرعة الإنترنت...';
+      return fs.exec('/usr/bin/curl',['-sS','-w','سرعة التحميل: %{speed_download} B/s | الزمن: %{time_total}s | HTTP: %{http_code}\n','-o','/dev/null','--max-time','15','http://speed.cloudflare.com/__down?bytes=5000000']).then(function(r){
+        out.textContent=((r.stdout||'')+(r.stderr||'')).trim()||'تم.';
+      });
+    }},_('Internet Speed'));
+
+    Promise.all([
+      fs.read('/proc/net/arp').catch(function(){return '';}),
+      fs.read('/tmp/dhcp.leases').catch(function(){return '';}),
+      Promise.all(['eth0','eth1','br-lan','wlan0','wlan1'].map(function(n){
+        return Promise.all([
+          fs.read('/sys/class/net/'+n+'/operstate').catch(function(){return 'down';}),
+          fs.read('/sys/class/net/'+n+'/statistics/rx_bytes').catch(function(){return '0';}),
+          fs.read('/sys/class/net/'+n+'/statistics/tx_bytes').catch(function(){return '0';})
+        ]).then(function(v){
+          var rx=(parseInt(v[1],10)||0)/(1024*1024),tx=(parseInt(v[2],10)||0)/(1024*1024);
+          return n+' ['+v[0].trim()+']: RX = '+rx.toFixed(2)+' MB | TX = '+tx.toFixed(2)+' MB';
+        });
+      }))
+    ]).then(function(res){
+      clientsPre.textContent='=== استهلاك المنافذ والوايرلس ===\n'+res[2].join('\n')+'\n\n=== الأجهزة المتصلة (IP & MAC) ===\n'+(res[0].trim()||'لا يوجد')+'\n\n=== أسماء الأجهزة (DHCP) ===\n'+(res[1].trim()||'DHCP معطل');
+    });
+
+    return E('div',{class:'cbi-map'},[
+      E('h2',{},_('QWAIRAH Ping & Speed')),
+      E('div',{class:'cbi-section'},[E('div',{class:'cbi-value'},[E('label',{class:'cbi-value-title'},_('Target Host')),E('div',{class:'cbi-value-field'},inp)]),E('p',{},[pBtn,sBtn,netBtn]),out]),
+      E('div',{class:'cbi-section'},[E('h3',{},_('Clients & Traffic Usage (الأجهزة المتصلة والاستهلاك)')),clientsPre])
+    ]);
+  },
+  handleSaveApply:null,handleSave:null,handleReset:null
+});
+EOF
+
+cat << 'EOF' > files/www/luci-static/resources/view/qwairah/schedule.js
+'use strict';
+'require view';'require fs';'require ui';
+return view.extend({
+  load:function(){return fs.read('/etc/crontabs/root').catch(function(){return '';});},
+  render:function(cronTxt){
+    var m=(cronTxt||'').match(/^(\d+)\s+(\d+)\s+\*\s+\*\s+\*\s+\/sbin\/reboot.*qwairah_auto_reboot/m);
+    var en=E('input',{type:'checkbox',checked:!!m});
+    var hr=E('input',{type:'number',min:'0',max:'23',value:m?m[2]:'4',style:'width:80px;'});
+    var mn=E('input',{type:'number',min:'0',max:'59',value:m?m[1]:'0',style:'width:80px;'});
+    var saveB=E('button',{class:'btn cbi-button-save',click:function(){
+      var lines=(cronTxt||'').split(/\r?\n/).filter(function(l){return l.trim()&&l.indexOf('qwairah_auto_reboot')===-1;});
+      if(en.checked){lines.push((parseInt(mn.value,10)||0)+' '+(parseInt(hr.value,10)||4)+' * * * /sbin/reboot # qwairah_auto_reboot');}
+      return fs.write('/etc/crontabs/root',(lines.length?lines.join('\n')+'\n':'')).then(function(){
+        return fs.exec('/etc/init.d/cron',['restart']).catch(function(){});
+      }).then(function(){ui.addNotification(null,E('p',_('تم حفظ جدول إعادة التشغيل التلقائي بنجاح')),'info');});
+    }},_('Save Schedule'));
+    return E('div',{class:'cbi-map'},[
+      E('h2',{},_('QWAIRAH Scheduled Reboot — إعادة التشغيل التلقائي')),
+      E('div',{class:'cbi-section'},[
+        E('div',{class:'cbi-value'},[E('label',{class:'cbi-value-title'},_('تفعيل إعادة التشغيل التلقائي')),E('div',{class:'cbi-value-field'},en)]),
+        E('div',{class:'cbi-value'},[E('label',{class:'cbi-value-title'},_('الساعة (0-23)')),E('div',{class:'cbi-value-field'},hr)]),
+        E('div',{class:'cbi-value'},[E('label',{class:'cbi-value-title'},_('الدقيقة (0-59)')),E('div',{class:'cbi-value-field'},mn)]),
+        E('p',{},[saveB])
+      ])
+    ]);
+  },
+  handleSaveApply:null,handleSave:null,handleReset:null
+});
+EOF
+
+cat << 'EOF' > files/www/luci-static/resources/view/qwairah/telegram.js
+'use strict';
+'require view';'require fs';'require ui';
+
+function parseConf(t){
+  var c={BOT_TOKEN:'7905762136:AAF1BeNXsjLnvOcxdv7e9PHK_CRoy06qBVE',CHAT_ID:'1017548476',NODE_NAME:'قويره'};
+  (t||'').split(/\r?\n/).forEach(function(l){
+    var m=l.match(/^\s*([A-Z0-9_]+)\s*=\s*"?(.*?)"?\s*$/);
+    if(m)c[m[1]]=m[2];
+  });
+  return c;
+}
+
+function buildConf(tokInp, chatInp, nodeInp){
+  var tok=(tokInp.value||'').trim();
+  var cid=(chatInp.value||'').trim();
+  var nod=(nodeInp.value||'').trim()||'قويره';
+  return 'BOT_TOKEN="'+tok+'"\nCHAT_ID="'+cid+'"\nNODE_NAME="'+nod+'"\n';
+}
+
+function runNotifyTest(out){
+  return fs.exec('/usr/bin/qwairah-tg-notify.sh',['test']).catch(function(){
+    return fs.exec('/bin/sh',['/usr/bin/qwairah-tg-notify.sh','test']);
+  }).then(function(r){
+    var res=(((r&&r.stdout)||'')+((r&&r.stderr)||'')).trim();
+    if(res.indexOf('"ok":true')!==-1){
+      out.textContent='تم إرسال التقرير إلى البوت بنجاح.';
+      ui.addNotification(null,E('p','تم إرسال التقرير إلى البوت بنجاح.'),'info');
+    } else {
+      out.textContent=res||(r&&r.code===0?'تم إرسال التقرير إلى البوت.':'تعذر الإرسال (رمز الخروج: '+(r?r.code:'?')+')');
+    }
+  });
+}
+
+return view.extend({
+  load:function(){
+    return fs.read('/etc/qwairah_tg.conf').catch(function(){
+      return 'BOT_TOKEN="7905762136:AAF1BeNXsjLnvOcxdv7e9PHK_CRoy06qBVE"\nCHAT_ID="1017548476"\nNODE_NAME="قويره"\n';
+    });
+  },
+  render:function(txt){
+    var c=parseConf(txt);
+    var tokInp=E('input',{
+      id:'qw-tg-token',
+      type:'text',
+      dir:'ltr',
+      value:c.BOT_TOKEN||'',
+      placeholder:'7905762136:AAF1BeNXsjLnvOcxdv7e9PHK_CRoy06qBVE',
+      style:'width:100%;box-sizing:border-box;font-family:monospace;direction:ltr;text-align:left;unicode-bidi:bidi-override;'
+    });
+    var chatInp=E('input',{
+      id:'qw-tg-chatid',
+      type:'text',
+      dir:'ltr',
+      value:c.CHAT_ID||'',
+      placeholder:'1017548476',
+      style:'width:100%;box-sizing:border-box;font-family:monospace;direction:ltr;text-align:left;'
+    });
+    var nodeInp=E('input',{
+      id:'qw-tg-node',
+      type:'text',
+      dir:'rtl',
+      value:c.NODE_NAME||'قويره',
+      placeholder:'قويره',
+      style:'width:100%;box-sizing:border-box;direction:rtl;text-align:right;'
+    });
+
+    var out=E('pre',{id:'qw-tg-out',dir:'rtl',style:'direction:rtl;text-align:right;unicode-bidi:plaintext;'},'أدخل البيانات ثم اضغط حفظ المعلومات أو إرسال التقرير إلى البوت.');
+
+    var saveB=E('button',{class:'btn cbi-button-save',click:function(){
+      var content=buildConf(tokInp,chatInp,nodeInp);
+      return fs.write('/etc/qwairah_tg.conf',content).then(function(){
+        out.textContent='تم حفظ المعلومات بنجاح.';
+        ui.addNotification(null,E('p','تم حفظ المعلومات بنجاح.'),'info');
+      }).catch(function(e){
+        out.textContent='تعذر الحفظ: '+(e&&e.message?e.message:String(e));
+      });
+    }},'حفظ المعلومات');
+
+    var testB=E('button',{class:'btn cbi-button-apply',style:'margin-right:8px;',click:function(){
+      var tok=(tokInp.value||'').trim();
+      var cid=(chatInp.value||'').trim();
+      if(!tok||!cid){
+        out.textContent='يرجى إدخال توكن بوت التيليجرام وآي دي التيليجرام أولاً.';
+        return;
+      }
+      var content=buildConf(tokInp,chatInp,nodeInp);
+      out.textContent='جاري حفظ المعلومات وإرسال التقرير إلى البوت...';
+      return fs.write('/etc/qwairah_tg.conf',content).then(function(){
+        return runNotifyTest(out);
+      }).catch(function(e){
+        out.textContent='تعذر الإرسال: '+(e&&e.message?e.message:String(e));
+      });
+    }},'إرسال التقرير إلى البوت');
+
+    return E('div',{class:'cbi-map',dir:'rtl',style:'direction:rtl;text-align:right;'},[
+      E('h2',{style:'direction:rtl;text-align:right;'},'إعدادات بوت التيليجرام'),
+      E('div',{class:'cbi-section',style:'direction:rtl;text-align:right;'},[
+        E('div',{class:'cbi-value'},[
+          E('label',{class:'cbi-value-title',for:'qw-tg-token',style:'direction:rtl;text-align:right;'},'توكن بوت التيليجرام'),
+          E('div',{class:'cbi-value-field',style:'direction:ltr;text-align:left;'},tokInp)
+        ]),
+        E('div',{class:'cbi-value'},[
+          E('label',{class:'cbi-value-title',for:'qw-tg-chatid',style:'direction:rtl;text-align:right;'},'آي دي التيليجرام'),
+          E('div',{class:'cbi-value-field',style:'direction:ltr;text-align:left;'},chatInp)
+        ]),
+        E('div',{class:'cbi-value'},[
+          E('label',{class:'cbi-value-title',for:'qw-tg-node',style:'direction:rtl;text-align:right;'},'اسم المودم'),
+          E('div',{class:'cbi-value-field',style:'direction:rtl;text-align:right;'},nodeInp)
+        ]),
+        E('p',{style:'margin-top:12px;direction:rtl;text-align:right;'},[saveB,testB]),
+        out
+      ])
+    ]);
+  },
+  handleSaveApply:null,handleSave:null,handleReset:null
+});
+EOF
+
+# 5) جافاسكربت القوائم والرام والمنافذ
+cat << 'EOF' > files/www/luci-static/resources/qwairah_menu_toggle.js
+document.addEventListener('click',function(e){
+  var t=e.target.closest('#topmenu>li.dropdown>a');if(!t)return;
+  var li=t.parentElement,sub=li.querySelector('.dropdown-menu');if(!sub)return;
+  e.preventDefault();var op=li.classList.contains('open');
+  document.querySelectorAll('#topmenu>li.dropdown.open').forEach(function(x){if(x!==li)x.classList.remove('open');});
+  li.classList.toggle('open',!op);
+});
+(function(){
+  if (!document.getElementById("qw-injected-css")) {
+    var lk = document.createElement("link");
+    lk.id = "qw-injected-css";
+    lk.rel = "stylesheet";
+    lk.href = "/luci-static/resources/qwairah_custom.css?v=" + Date.now();
+    (document.head || document.documentElement).appendChild(lk);
+  }
+  function fmtSpd(s,st){var n=parseInt(s,10);if(!isNaN(n)&&n>0&&st!=='down')return (n>=1000?'1 جيجابت/ث':'100 ميجابت/ث')+' ('+n+' Mbps)';return (st==='up')?'مرتبط':'غير مرتبط / مفصول';}
+  function ubus(obj,fn,p){
+    var sid=(window.L&&L.env&&L.env.sessionid)||'00000000000000000000000000000000';
+    return fetch('/ubus',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:Date.now(),method:'call',params:[sid,obj,fn,p||{}]})})
+      .then(function(r){return r.json();}).then(function(j){return (j&&j.result&&j.result[0]===0)?(j.result[1]||{}):null;}).catch(function(){return null;});
+  }
+  function mountBox(){
+    var ok=/\/status\/overview\/?$/.test(location.pathname)||/\/admin\/status\/?$/.test(location.pathname)||!!document.querySelector('.cbi-map');
+    if(!ok||document.getElementById('qw-overview-ports-card'))return;
+    var host=document.querySelector('#maincontent .cbi-map')||document.querySelector('#maincontent')||document.body;
+    var card=document.createElement('div');card.id='qw-overview-ports-card';card.className='cbi-section';
+    card.style.cssText='margin:14px 0;padding:12px;background:rgba(7,36,32,0.92);border:1px solid rgba(234,179,8,.65);border-radius:6px;';
+    var h=document.createElement('h3');h.textContent='المنافذ والرام (Ports, Cable Speed & RAM)';h.style.cssText='margin:0 0 8px 0;color:#fef08a;';
+    var pre=document.createElement('pre');pre.id='qw-overview-ports-pre';pre.textContent='جاري التحميل...';
+    card.appendChild(h);card.appendChild(pre);host.appendChild(card);
+  }
+  function refresh(){
+    mountBox();var pre=document.getElementById('qw-overview-ports-pre');if(!pre)return;
+    var ramP=ubus('file','read',{path:'/proc/meminfo'}).then(function(r){
+      var m=(r&&r.data)||'',t=0,a=0;
+      m.split(/\r?\n/).forEach(function(l){var x;if((x=l.match(/^MemTotal:\s+(\d+)\s+kB/)))t=+x[1];if((x=l.match(/^MemAvailable:\s+(\d+)\s+kB/)))a=+x[1];});
+      return t?'الرام: المستخدم '+Math.max(0,(t-a)/1024).toFixed(2)+' MiB / الإجمالي '+(t/1024).toFixed(2)+' MiB (المتاح '+(a/1024).toFixed(2)+' MiB)':'الرام: غير متاح';
+    });
+    var portsP=Promise.all(['eth0','eth1','br-lan'].map(function(n){
+      return Promise.all([ubus('file','read',{path:'/sys/class/net/'+n+'/operstate'}),ubus('file','read',{path:'/sys/class/net/'+n+'/speed'}),ubus('file','read',{path:'/sys/class/net/'+n+'/duplex'})]).then(function(v){
+        var st=(v[0]&&v[0].data?v[0].data.trim():'unknown'),sp=(v[1]&&v[1].data?v[1].data.trim():''),dp=(v[2]&&v[2].data?v[2].data.trim():'');
+        var role=(n==='eth1')?'WAN / Port 2':(n==='eth0'?'LAN / Port 1':'Bridge LAN');
+        return role+' ('+n+'): الحالة = '+st+' | الكابل = '+fmtSpd(sp,st)+(dp&&st==='up'?' | '+dp:'');
+      });
+    }));
+    Promise.all([ramP,portsP]).then(function(res){pre.textContent=res[0]+'\n----------------------------------------\n'+res[1].join('\n');});
+  }
+  window.addEventListener('load',function(){setTimeout(refresh,500);setInterval(refresh,10000);});
+})();
+EOF
+
+# 6) سكربت التيليجرام والخدمات و hotplug
+cat << 'EOF' > files/usr/bin/qwairah-tg-notify.sh
+#!/bin/sh
+CONF="/etc/qwairah_tg.conf"
+[ -f "$CONF" ] && . "$CONF"
+[ -z "$BOT_TOKEN" ] || [ -z "$CHAT_ID" ] && exit 0
+
+MODE="${1:-boot}"
+DETAIL="${2:-}"
+RAW_NODE="${NODE_NAME:-$(uci -q get system.@system[0].hostname || echo قويره)}"
+MODEM_NAME=$(printf '%s' "$RAW_NODE" | sed 's/QWAIRAH/قويره/g')
+MODEL="$(cat /tmp/sysinfo/model 2>/dev/null || echo 'KT KM08-708H')"
+LAN_IP="$(ip -4 addr show br-lan 2>/dev/null | awk '/inet / {print $2}' | cut -d/ -f1 | head -n1)"
+[ -z "$LAN_IP" ] && LAN_IP="$(uci -q get network.lan.ipaddr || echo '192.168.1.1')"
+DHCP_STATE=$([ "$(uci -q get dhcp.lan.ignore)" = "1" ] && echo "معطل (OFF)" || echo "شغال (ON)")
+WIFI_2G="$(uci -q get wireless.default_radio0.ssid || echo 'QWAIRAH 2.4G')"
+WIFI_5G="$(uci -q get wireless.default_radio1.ssid || echo 'QWAIRAH 5.8G')"
+PORTS=$(for d in /sys/class/net/*; do
+  n=$(basename "$d")
+  case "$n" in lo) continue ;; esac
+  st=$(cat "$d/operstate" 2>/dev/null || echo "down")
+  sp=$(cat "$d/speed" 2>/dev/null)
+  [ -n "$sp" ] && [ "$sp" -gt 0 ] 2>/dev/null && printf "%s:%s(%sMb) " "$n" "$st" "$sp" || printf "%s:%s " "$n" "$st"
+done)
+
+url_encode_bytes() {
+  LC_ALL=C hexdump -v -e '/1 "%02X\n"' | awk '
+    BEGIN {
+      for (i = 0; i < 16; i++) h[sprintf("%X", i)] = i
+      for (c = 32; c < 127; c++) ch[c] = sprintf("%c", c)
+    }
+    /^[0-9A-Fa-f]{2}$/ {
+      u = toupper($0)
+      b = h[substr(u, 1, 1)] * 16 + h[substr(u, 2, 1)]
+      if ((b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126) printf "%s", ch[b]
+      else if (b == 32) printf "+"
+      else printf "%%%s", u
+    }
+  '
+}
+
+send_tg() {
+  TXT="$1"
+  TOUT="${2:-12}"
+  if command -v curl >/dev/null 2>&1; then
+    curl -sSk --max-time "$TOUT" -X POST "https://api.telegram.org/bot${BOT_TOKEN}/sendMessage" \
+      --data-urlencode "chat_id=${CHAT_ID}" \
+      --data-urlencode "text=${TXT}"
+    return $?
+  fi
+  ENC=$(printf '%s' "$TXT" | url_encode_bytes)
+  URL="https://api.telegram.org/bot${BOT_TOKEN}/sendMessage?chat_id=${CHAT_ID}&text=${ENC}"
+  if command -v uclient-fetch >/dev/null 2>&1; then
+    uclient-fetch --no-check-certificate -T "$TOUT" -q -O - "$URL"
+  elif command -v wget >/dev/null 2>&1; then
+    wget --no-check-certificate -T "$TOUT" -qO - "$URL"
+  else
+    return 1
+  fi
+}
+
+if [ "$MODE" = "shutdown" ]; then
+  RAW=$(printf '🔴 تنبيه إطفاء / إعادة تشغيل — شبكة قـويــره نت\n📡 الموديل: %s (%s)\n🌐 الآيبي: %s\n⚙️ حالة DHCP: %s' "$MODEL" "$MODEM_NAME" "$LAN_IP" "$DHCP_STATE")
+  send_tg "$RAW" 6
+elif [ "$MODE" = "test" ]; then
+  P_AVG="$(ping -c 3 -W 2 1.1.1.3 2>/dev/null | awk -F/ '/round-trip|rtt/ {print $5}' | head -n1)"
+  RAW=$(printf '✅ تقرير تشغيل وحالة — شبكة قـويــره نت\n📡 الموديل: %s (%s)\n🌐 الآيبي: %s\n⚙️ حالة DHCP: %s\n📶 الواي فاي: 2.4G=%s | 5.8G=%s\n🔌 المنافذ: %s\n⏱️ البينج (1.1.1.3): %s ms' "$MODEL" "$MODEM_NAME" "$LAN_IP" "$DHCP_STATE" "$WIFI_2G" "$WIFI_5G" "${PORTS:-لا يوجد}" "${P_AVG:-انتهت المهلة}")
+  send_tg "$RAW" 12
+elif [ "$MODE" = "event" ]; then
+  RAW=$(printf '🔔 تنبيه ارتباط/تحديث — شبكة قـويــره نت\n📡 الموديل: %s (%s)\n🌐 الآيبي: %s\n⚙️ حالة DHCP: %s\n📋 التفاصيل: %s' "$MODEL" "$MODEM_NAME" "$LAN_IP" "$DHCP_STATE" "${DETAIL:-تحديث}")
+  send_tg "$RAW" 10
+else
+  i=0
+  while [ $i -lt 15 ]; do
+    ping -c 1 -W 2 1.1.1.3 >/dev/null 2>&1 && break
+    sleep 3
+    i=$((i + 1))
+  done
+  P_AVG="$(ping -c 4 -W 2 1.1.1.3 2>/dev/null | awk -F/ '/round-trip|rtt/ {print $5}' | head -n1)"
+  RAW=$(printf '🟢 تقرير تشغيل العقدة — شبكة قـويــره نت\n📡 الموديل: %s (%s)\n🌐 الآيبي: %s\n⚙️ حالة DHCP: %s\n📶 الواي فاي: 2.4G=%s | 5.8G=%s\n🔌 المنافذ: %s\n⏱️ البينج (1.1.1.3): %s ms' "$MODEL" "$MODEM_NAME" "$LAN_IP" "$DHCP_STATE" "$WIFI_2G" "$WIFI_5G" "${PORTS:-لا يوجد}" "${P_AVG:-انتهت المهلة}")
+  send_tg "$RAW" 12
+fi
+EOF
+chmod +x files/usr/bin/qwairah-tg-notify.sh
+
+cat << 'EOF' > files/etc/init.d/qwairah-tg
+#!/bin/sh /etc/rc.common
+
+START=99
+STOP=10
+
+SCRIPT="/usr/bin/qwairah-tg-notify.sh"
+
+start() {
+  [ -x "$SCRIPT" ] || return 0
+  /bin/sh "$SCRIPT" boot >/dev/null 2>&1 &
+}
+
+stop() {
+  [ -x "$SCRIPT" ] || return 0
+  /bin/sh "$SCRIPT" shutdown >/dev/null 2>&1
+  sleep 1
+}
+EOF
+chmod +x files/etc/init.d/qwairah-tg
+
+cat << 'EOF' > files/etc/hotplug.d/iface/99-qwairah-iface
+#!/bin/sh
+[ -z "$INTERFACE" ] && exit 0
+if [ "$ACTION" = "ifup" ]; then
+    /usr/bin/qwairah-tg-notify.sh event "تم توصيل منفذ/واجهة: ${INTERFACE}" >/dev/null 2>&1 &
+elif [ "$ACTION" = "ifdown" ]; then
+    /usr/bin/qwairah-tg-notify.sh event "تم فصل منفذ/واجهة: ${INTERFACE}" >/dev/null 2>&1 &
+fi
+EOF
+chmod +x files/etc/hotplug.d/iface/99-qwairah-iface
+
+cat << 'EOF' > files/etc/hotplug.d/neigh/99-qwairah-neigh
+#!/bin/sh
+if [ "$ACTION" = "add" ] || [ "$ACTION" = "new" ]; then
+    MAC_ADDR="${LLADDR:-unknown}"
+    [ "$MAC_ADDR" = "unknown" ] && exit 0
+    IP_FOUND=$(awk -v m="$MAC_ADDR" 'tolower($4)==tolower(m){print $1; exit}' /proc/net/arp 2>/dev/null)
+    HOST_FOUND=$(awk -v m="$MAC_ADDR" 'tolower($3)==tolower(m){print $4; exit}' /tmp/dhcp.leases 2>/dev/null)
+    /usr/bin/qwairah-tg-notify.sh event "ارتباط جهاز/مودم | الواجهة: ${DEV:-br-lan} | MAC: ${MAC_ADDR} | IP: ${IP_FOUND:-غير محدد} | الاسم: ${HOST_FOUND:-غير معروف}" >/dev/null 2>&1 &
+fi
+EOF
+chmod +x files/etc/hotplug.d/neigh/99-qwairah-neigh
+
+# 7) التهيئة الأولية لـ KT KM08-708H
+cat << 'EOF' > files/etc/uci-defaults/99-qwairah-km08
+#!/bin/sh
+MODEL_NAME="KT KM08-708H"
+
+uci set system.@system[0].hostname='QWAIRAH-KM08-708H'
+uci set system.@system[0].zonename='Asia/Aden'
+uci set system.@system[0].timezone='<+03>-3'
+uci commit system
+
+mkdir -p /tmp/sysinfo
+printf '%s\n' "$MODEL_NAME" > /tmp/sysinfo/model 2>/dev/null || true
+if [ -f /tmp/sysinfo/board.json ]; then
+    sed -i "s/\"model\": *\"[^\"]*\"/\"model\": \"${MODEL_NAME}\"/g" /tmp/sysinfo/board.json 2>/dev/null || true
+fi
+
+uci set luci.main.lang='ar'
+uci commit luci
+
+for hdr in /www/luci-static/bootstrap/header.htm /usr/lib/lua/luci/view/themes/bootstrap/header.htm /usr/share/ucode/luci/template/themes/bootstrap/header.ut; do
+    if [ -f "$hdr" ] && ! grep -q "qwairah_custom.css" "$hdr"; then
+        sed -i 's|</head>|<link rel="stylesheet" href="/luci-static/bootstrap/css/qwairah_custom.css" /></head>|g' "$hdr"
+    fi
+done
+
+for ftr in /www/luci-static/bootstrap/footer.htm /usr/lib/lua/luci/view/themes/bootstrap/footer.htm /usr/share/ucode/luci/template/themes/bootstrap/footer.ut; do
+    if [ -f "$ftr" ] && ! grep -q "qwairah_menu_toggle.js" "$ftr"; then
+        sed -i 's|</body>|<script src="/luci-static/resources/qwairah_menu_toggle.js"></script></body>|g' "$ftr"
+    fi
+done
+
+uci set network.lan.proto='static'
+uci set network.lan.ipaddr='192.168.1.1'
+uci set network.lan.netmask='255.255.255.0'
+uci delete network.lan.dns 2>/dev/null
+uci add_list network.lan.dns='1.1.1.3'
+uci add_list network.lan.dns='1.0.0.3'
+uci delete network.lan.ip6assign 2>/dev/null
+uci set network.lan.delegate='0'
+
+if uci -q get network.wan >/dev/null; then
+    WAN_DEV=$(uci -q get network.wan.device || uci -q get network.wan.ifname)
+    [ -n "$WAN_DEV" ] && uci add_list network.@device[0].ports="$WAN_DEV" 2>/dev/null
+    uci delete network.wan 2>/dev/null
+    uci delete network.wan6 2>/dev/null
+fi
+uci commit network
+
+uci set dhcp.lan.ignore='1'
+uci set dhcp.lan.dhcpv6='disabled'
+uci set dhcp.lan.ra='disabled'
+uci set dhcp.lan.ndp='disabled'
+uci commit dhcp
+
+rand_mac() {
+    printf '02:%02x:%02x:%02x:%02x:%02x' \
+      $(( $(tr -dc '0-9' < /dev/urandom | head -c 2) % 255 )) \
+      $(( $(tr -dc '0-9' < /dev/urandom | head -c 2) % 255 )) \
+      $(( $(tr -dc '0-9' < /dev/urandom | head -c 2) % 255 )) \
+      $(( $(tr -dc '0-9' < /dev/urandom | head -c 2) % 255 )) \
+      $(( $(tr -dc '0-9' < /dev/urandom | head -c 2) % 255 ))
+}
+
+# radio0 = 2.4GHz
+if uci -q get wireless.radio0 >/dev/null; then
+    uci set wireless.radio0.disabled='0'
+    uci set wireless.radio0.country='PA'
+    uci set wireless.radio0.channel='6'
+    uci set wireless.radio0.htmode='HT20'
+    uci set wireless.radio0.txpower='30'
+    uci delete wireless.radio0.macaddr 2>/dev/null
+
+    uci set wireless.default_radio0='wifi-iface'
+    uci set wireless.default_radio0.device='radio0'
+    uci set wireless.default_radio0.network='lan'
+    uci set wireless.default_radio0.mode='ap'
+    uci set wireless.default_radio0.wds='1'
+    uci set wireless.default_radio0.ssid='QWAIRAH 2.4G'
+    uci set wireless.default_radio0.encryption='none'
+    uci set wireless.default_radio0.macaddr="$(rand_mac)"
+fi
+
+# radio1 = 5.8GHz
+if uci -q get wireless.radio1 >/dev/null; then
+    uci set wireless.radio1.disabled='0'
+    uci set wireless.radio1.country='PA'
+    uci set wireless.radio1.channel='104'
+    uci set wireless.radio1.htmode='VHT80'
+    uci set wireless.radio1.txpower='30'
+    uci delete wireless.radio1.macaddr 2>/dev/null
+
+    uci set wireless.default_radio1='wifi-iface'
+    uci set wireless.default_radio1.device='radio1'
+    uci set wireless.default_radio1.network='lan'
+    uci set wireless.default_radio1.mode='ap'
+    uci set wireless.default_radio1.wds='1'
+    uci set wireless.default_radio1.ssid='QWAIRAH 5.8G'
+    uci set wireless.default_radio1.encryption='none'
+    uci set wireless.default_radio1.macaddr="$(rand_mac)"
+fi
+uci commit wireless
+
+touch /etc/crontabs/root
+if [ ! -f /etc/qwairah_tg.conf ]; then
+    printf 'BOT_TOKEN="%s"\nCHAT_ID="%s"\nNODE_NAME="%s"\n' "7905762136:AAF1BeNXsjLnvOcxdv7e9PHK_CRoy06qBVE" "1017548476" "قويره" > /etc/qwairah_tg.conf
+    chmod 600 /etc/qwairah_tg.conf
+fi
+
+for led in /sys/class/leds/*; do
+    [ -d "$led" ] && echo "default-on" > "$led/trigger" 2>/dev/null
+done
+
+/etc/init.d/firewall disable 2>/dev/null
+/etc/init.d/firewall stop 2>/dev/null
+/etc/init.d/cron enable 2>/dev/null
+/etc/init.d/lldpd enable 2>/dev/null
+/etc/init.d/lldpd start 2>/dev/null
+/etc/init.d/watchcat enable 2>/dev/null
+/etc/init.d/qwairah-tg enable 2>/dev/null
+
+if ! grep -q "qwairah_mndp" /etc/rc.local; then
+    sed -i "s|exit 0|printf 'KT KM08-708H\n' > /tmp/sysinfo/model 2>/dev/null\n/usr/bin/qwairah_mndp \&\nexit 0|g" /etc/rc.local
+fi
+
+rm -rf /tmp/luci-indexcache /tmp/luci-modulecache /var/luci-* 2>/dev/null || true
+exit 0
+EOF
+chmod +x files/etc/uci-defaults/99-qwairah-km08
+
+# 8) سكربت البناء لـ KT KM08-708H (ramips/mt7621) وإخراج نسختي الإقلاع والتحديث
+cat << 'EOF' > scripts/build_km08.sh
+#!/usr/bin/env bash
+set -e
+ROOT_DIR="$(pwd)"
+
+rm -rf openwrt
+git clone --branch openwrt-23.05 --depth 1 https://github.com/openwrt/openwrt.git openwrt
+cd openwrt
+
+mkdir -p package/kernel/mac80211/patches/subsys
+sed -i 's/20)/40)/g' package/firmware/wireless-regdb/Makefile 2>/dev/null || true
+
+./scripts/feeds update -a
+./scripts/feeds install -a
+
+find feeds/luci package -type f \( -name "*.htm" -o -name "*.ut" -o -name "*.js" -o -name "*.lua" -o -name "*.po" \) \
+  -exec sed -i 's|AL-MALAKI|QWAIRAH قويره|gi; s|OpenWrt 23.05|QWAIRAH قويره OpenWrt 23.05|g; s|https://github.com/openwrt/luci|#|g; s|Powered by LuCI.*|QWAIRAH قويره|g' {} + 2>/dev/null || true
+
+BASE_DTS=$(ls target/linux/ramips/dts/mt7621_*.dts 2>/dev/null | head -n 1)
+if [ -n "$BASE_DTS" ]; then
+    cp "$BASE_DTS" target/linux/ramips/dts/mt7621_kt_km08-708h.dts
+    python3 -c '
+p = "target/linux/ramips/dts/mt7621_kt_km08-708h.dts"
+s = open(p).read()
+s = s.replace("compatible =", "compatible = \"kt,km08-708h\",", 1)
+open(p, "w").write(s)
+' || true
+fi
+
+python3 - << 'PYEOF'
+mk_path = "target/linux/ramips/image/mt7621.mk"
+with open(mk_path, "r") as f:
+    content = f.read()
+
+tag = "define Device/kt_km08-708h"
+while tag in content:
+    start = content.index(tag)
+    end = content.find("\nendef", start)
+    if end != -1:
+        content = content[:start] + content[end+6:]
+    else:
+        break
+content = content.replace("TARGET_DEVICES += kt_km08-708h\n", "")
+
+block = """
+define Device/kt_km08-708h
+  $(Device/dsa-migration)
+  $(Device/uimage-lzma-loader)
+  DEVICE_VENDOR := KT
+  DEVICE_MODEL := KM08-708H
+  DEVICE_DTS := mt7621_kt_km08-708h
+  SUPPORTED_DEVICES += kt,km08-708h
+  DEVICE_PACKAGES := kmod-mt7603 kmod-mt76x2 kmod-mt7615-firmware kmod-mt7615e
+  IMAGE/sysupgrade.bin := append-kernel | append-rootfs | pad-rootfs | append-metadata
+endef
+TARGET_DEVICES += kt_km08-708h
+"""
+
+with open(mk_path, "w") as f:
+    f.write(content + block)
+PYEOF
+
+cat << 'CONF' > .config
+CONFIG_TARGET_ramips=y
+CONFIG_TARGET_ramips_mt7621=y
+CONFIG_TARGET_ramips_mt7621_DEVICE_kt_km08-708h=y
+CONFIG_TARGET_MULTI_PROFILE=n
+CONFIG_PACKAGE_kmod-mt7603=y
+CONFIG_PACKAGE_kmod-mt76x2=y
+CONFIG_PACKAGE_kmod-mt7615-firmware=y
+CONFIG_PACKAGE_kmod-mt7615e=y
+CONFIG_PACKAGE_luci=y
+CONFIG_PACKAGE_luci-base=y
+CONFIG_PACKAGE_luci-mod-admin-full=y
+CONFIG_PACKAGE_luci-i18n-base-ar=y
+CONFIG_PACKAGE_luci-i18n-base-en=y
+CONFIG_PACKAGE_luci-i18n-opkg-ar=y
+CONFIG_PACKAGE_luci-theme-bootstrap=y
+CONFIG_PACKAGE_luci-app-sqm=y
+CONFIG_PACKAGE_luci-i18n-sqm-ar=y
+CONFIG_PACKAGE_luci-app-nlbwmon=y
+CONFIG_PACKAGE_luci-app-commands=y
+CONFIG_PACKAGE_luci-app-ttyd=y
+CONFIG_PACKAGE_luci-app-watchcat=y
+CONFIG_PACKAGE_luci-app-lldpd=y
+CONFIG_PACKAGE_lldpd=y
+CONFIG_PACKAGE_wpad-mesh-openssl=y
+CONFIG_PACKAGE_kmod-batman-adv=y
+CONFIG_PACKAGE_openssh-sftp-server=y
+CONFIG_PACKAGE_dropbear=y
+CONFIG_PACKAGE_curl=y
+CONFIG_PACKAGE_jq=y
+CONFIG_PACKAGE_ca-bundle=y
+CONFIG_PACKAGE_iw=y
+CONFIG_PACKAGE_iwinfo=y
+CONFIG_PACKAGE_ethtool=y
+CONFIG_PACKAGE_ip-full=y
+CONFIG_PACKAGE_iptables-mod-extra=y
+CONF
+
+make defconfig
+make toolchain/install -j"$(nproc)"
+
+TOOLCHAIN_GCC=$(find staging_dir/toolchain-* -name "mipsel-openwrt-linux*-gcc" 2>/dev/null | head -n 1)
+mkdir -p "$ROOT_DIR/files/usr/bin"
+if [ -n "$TOOLCHAIN_GCC" ]; then
+    "$TOOLCHAIN_GCC" -O2 -s "$ROOT_DIR/src/qwairah_mndp.c" -o "$ROOT_DIR/files/usr/bin/qwairah_mndp"
+    chmod +x "$ROOT_DIR/files/usr/bin/qwairah_mndp"
+fi
+
+cp -rf "$ROOT_DIR/files/." files/
+
+make -j"$(nproc)" || { make -j1 target/linux/install V=sc; exit 1; }
+
+mkdir -p "$ROOT_DIR/artifacts_out"
+cp -f bin/targets/ramips/mt7621/*km08-708h*initramfs* bin/targets/ramips/mt7621/*km08-708h*sysupgrade.bin bin/targets/ramips/mt7621/*km08-708h*kernel.bin "$ROOT_DIR/artifacts_out/" 2>/dev/null || true
+ls -lh "$ROOT_DIR/artifacts_out/"
+EOF
+chmod +x scripts/build_km08.sh
+
+# 9) ملف GitHub Actions
+cat << 'EOF' > .github/workflows/build.yml
+name: Build QWAIRAH KT KM08-708H (MT7621)
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+      - name: Install Build Dependencies
+        run: sudo apt-get update && sudo apt-get install -y build-essential clang flex bison gawk gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev python3-distutils rsync unzip zlib1g-dev file wget
+      - name: Run Build Script
+        run: bash scripts/build_km08.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QWAIRAH-KM08-708H-MT7621-Firmware
+          path: artifacts_out/*
+EOF
+
+git config http.postBuffer 524288000
+git add .
+git commit -m "Build QWAIRAH KT KM08-708H firmware with logo, theme, MNDP and Telegram"
+git push -u origin main --force

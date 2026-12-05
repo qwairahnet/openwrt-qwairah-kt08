@@ -1,0 +1,46 @@
+#!/bin/sh
+MODEL_NAME="Mercury KM08-708H"
+HOST_NAME="QWAIRAH-KM08-708H"
+
+uci set system.@system[0].hostname="${HOST_NAME}"
+uci set system.@system[0].zonename='Asia/Aden'
+uci set system.@system[0].timezone='<+03>-3'
+uci commit system
+
+mkdir -p /tmp/sysinfo
+printf '%s\n' "${MODEL_NAME}" > /tmp/sysinfo/model 2>/dev/null || true
+
+uci set luci.main.lang='ar'
+uci commit luci
+
+setup_radio() {
+    DEV="$1"
+    SSID_VAL="$2"
+    CH_VAL="$3"
+    HT_VAL="$4"
+    TX_VAL="$5"
+    uci -q get "wireless.$DEV" >/dev/null || return 0
+    uci set "wireless.$DEV.disabled='0'"
+    uci set "wireless.$DEV.country='PA'"
+    uci set "wireless.$DEV.channel='${CH_VAL}'"
+    uci set "wireless.$DEV.htmode='${HT_VAL}'"
+    uci set "wireless.$DEV.txpower='${TX_VAL}'"
+
+    IFACE_SEC=$(uci show wireless 2>/dev/null | awk -F"[.=]" -v d="$DEV" '$3=="device" && $0 ~ "=\x27?"d"\x27?$" {print $2; exit}')
+    [ -z "$IFACE_SEC" ] && IFACE_SEC="default_${DEV}"
+    uci set "wireless.$IFACE_SEC=wifi-iface"
+    uci set "wireless.$IFACE_SEC.device=$DEV"
+    uci set "wireless.$IFACE_SEC.network='lan'"
+    uci set "wireless.$IFACE_SEC.mode='ap'"
+    uci set "wireless.$IFACE_SEC.wds='1'"
+    uci set "wireless.$IFACE_SEC.ssid=$SSID_VAL"
+    uci set "wireless.$IFACE_SEC.encryption='none'"
+}
+
+setup_radio "radio0" "QWAIRAH 2.4G" "6" "HT20" "20"
+setup_radio "radio1" "QWAIRAH 5.8G" "36" "VHT40" "23"
+uci commit wireless
+
+/etc/init.d/qwairah-mndp enable 2>/dev/null || true
+rm -rf /tmp/luci-indexcache /tmp/luci-modulecache /var/luci-* 2>/dev/null || true
+exit 0
