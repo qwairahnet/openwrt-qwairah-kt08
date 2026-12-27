@@ -1,0 +1,37 @@
+name: Build qwairah_mndp (ARMv7 OpenWrt 23.05.3)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - "src/qwairah_mndp.c"
+      - "package/qwairah-mndp/**"
+      - ".github/workflows/build-mndp-arm.yml"
+
+jobs:
+  build-arm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download OpenWrt 23.05.3 ipq40xx SDK
+        run: |
+          SDK_URL="https://downloads.openwrt.org/releases/23.05.3/targets/ipq40xx/generic/openwrt-sdk-23.05.3-ipq40xx-generic_gcc-12.3.0_musl_eabi.Linux-x86_64.tar.xz"
+          curl -fsSL "$SDK_URL" -o sdk.tar.xz
+          tar -xf sdk.tar.xz
+          mv openwrt-sdk-* sdk
+
+      - name: Compile ARMv7 binary
+        run: |
+          TOOLCHAIN=$(find sdk/staging_dir -maxdepth 2 -name "toolchain-arm_cortex-a7_gcc-12.3.0_musl_eabi" | head -n1)
+          CC="$TOOLCHAIN/bin/arm-openwrt-linux-muslgnueabi-gcc"
+          "$CC" -Os -s -Wall -Wextra \
+            -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
+            src/qwairah_mndp.c -o qwairah_mndp_arm
+          ls -la qwairah_mndp_arm
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwairah_mndp-ipq40xx-23.05.3
+          path: qwairah_mndp_arm
