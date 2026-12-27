@@ -52,18 +52,19 @@ jobs:
           tar -xf sdk.tar.xz
           mv openwrt-sdk-* sdk
 
-      - name: Compile MIPS Big-Endian binary for Node 29
+      - name: Compile MIPSEL binary for Node 29
         run: |
-          CC=$(find sdk/staging_dir -type f -name "mips-openwrt-linux-musl-gcc" | head -n1)
+          ls -la sdk/staging_dir
+          CC=$(find sdk/staging_dir -type f -name "*-openwrt-linux-musl*-gcc" | grep -E "mipsel|mips" | head -n1)
           echo "CC=$CC"
           test -n "$CC"
           TOOLCHAIN=$(dirname "$(dirname "$CC")")
           export STAGING_DIR="$TOOLCHAIN"
-          "$CC" -Os -s -Wall -Wextra src/qwairah_mndp.c -o qwairah_mndp_mips_29
-          ls -la qwairah_mndp_mips_29
+          "$CC" -Os -s -Wall -Wextra src/qwairah_mndp.c -o qwairah_mndp_mipsel_29
+          ls -la qwairah_mndp_mipsel_29
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: qwairah_mndp-phicomm-mips-21.02.3
-          path: qwairah_mndp_mips_29
+          name: qwairah_mndp-phicomm-mipsel-21.02.3
+          path: qwairah_mndp_mipsel_29
