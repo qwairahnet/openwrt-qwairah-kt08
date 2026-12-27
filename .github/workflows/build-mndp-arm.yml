@@ -39,3 +39,31 @@ jobs:
         with:
           name: qwairah_mndp-ipq40xx-23.05.3
           path: qwairah_mndp_arm
+
+  build-mips-29:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download OpenWrt 21.02.3 ramips mt7620 SDK
+        run: |
+          SDK_URL="https://downloads.openwrt.org/releases/21.02.3/targets/ramips/mt7620/openwrt-sdk-21.02.3-ramips-mt7620_gcc-8.4.0_musl.Linux-x86_64.tar.xz"
+          curl -fsSL "$SDK_URL" -o sdk.tar.xz
+          tar -xf sdk.tar.xz
+          mv openwrt-sdk-* sdk
+
+      - name: Compile MIPS Big-Endian binary for Node 29
+        run: |
+          CC=$(find sdk/staging_dir -type f -name "mips-openwrt-linux-musl-gcc" | head -n1)
+          echo "CC=$CC"
+          test -n "$CC"
+          TOOLCHAIN=$(dirname "$(dirname "$CC")")
+          export STAGING_DIR="$TOOLCHAIN"
+          "$CC" -Os -s -Wall -Wextra src/qwairah_mndp.c -o qwairah_mndp_mips_29
+          ls -la qwairah_mndp_mips_29
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwairah_mndp-phicomm-mips-21.02.3
+          path: qwairah_mndp_mips_29
