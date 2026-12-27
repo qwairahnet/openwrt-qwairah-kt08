@@ -68,3 +68,32 @@ jobs:
         with:
           name: qwairah_mndp-phicomm-mipsel-21.02.3
           path: qwairah_mndp_mipsel_29
+
+  build-aarch64-8:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download OpenWrt 23.05.3 armsr armv8 SDK
+        run: |
+          SDK_URL="https://downloads.openwrt.org/releases/23.05.3/targets/armsr/armv8/openwrt-sdk-23.05.3-armsr-armv8_gcc-12.3.0_musl.Linux-x86_64.tar.xz"
+          curl -fsSL "$SDK_URL" -o sdk.tar.xz
+          tar -xf sdk.tar.xz
+          mv openwrt-sdk-* sdk
+
+      - name: Compile aarch64 binary for Node 8
+        run: |
+          ls -la sdk/staging_dir
+          CC=$(find sdk/staging_dir -type f -name "aarch64-openwrt-linux-musl-gcc" | head -n1)
+          echo "CC=$CC"
+          test -n "$CC"
+          TOOLCHAIN=$(dirname "$(dirname "$CC")")
+          export STAGING_DIR="$TOOLCHAIN"
+          "$CC" -Os -s -Wall -Wextra src/qwairah_mndp.c -o qwairah_mndp_aarch64_8
+          ls -la qwairah_mndp_aarch64_8
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwairah_mndp-sakhr-aarch64-23.05.3
+          path: qwairah_mndp_aarch64_8
