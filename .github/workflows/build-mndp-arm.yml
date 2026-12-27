@@ -97,3 +97,31 @@ jobs:
         with:
           name: qwairah_mndp-sakhr-aarch64-23.05.3
           path: qwairah_mndp_aarch64_8
+
+  build-mt7621-5-3:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download OpenWrt 23.05.3 ramips mt7621 SDK
+        run: |
+          SDK_URL="https://downloads.openwrt.org/releases/23.05.3/targets/ramips/mt7621/openwrt-sdk-23.05.3-ramips-mt7621_gcc-12.3.0_musl.Linux-x86_64.tar.xz"
+          curl -fsSL "$SDK_URL" -o sdk.tar.xz
+          tar -xf sdk.tar.xz
+          mv openwrt-sdk-* sdk
+
+      - name: Compile mipsel_24kc binary for Node 5.3
+        run: |
+          CC=$(find sdk/staging_dir -type f -name "mipsel-openwrt-linux-musl-gcc" | head -n1)
+          echo "CC=$CC"
+          test -n "$CC"
+          TOOLCHAIN=$(dirname "$(dirname "$CC")")
+          export STAGING_DIR="$TOOLCHAIN"
+          "$CC" -Os -s -Wall -Wextra src/qwairah_mndp.c -o qwairah_mndp_mt7621_5_3
+          ls -la qwairah_mndp_mt7621_5_3
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: qwairah_mndp-kt08-mt7621-23.05.3
+          path: qwairah_mndp_mt7621_5_3
