@@ -23,8 +23,12 @@ jobs:
 
       - name: Compile ARMv7 binary
         run: |
-          TOOLCHAIN=$(find sdk/staging_dir -maxdepth 2 -name "toolchain-arm_cortex-a7_gcc-12.3.0_musl_eabi" | head -n1)
-          CC="$TOOLCHAIN/bin/arm-openwrt-linux-muslgnueabi-gcc"
+          ls -la sdk/staging_dir
+          CC=$(find sdk/staging_dir -type f -name "arm-openwrt-linux-muslgnueabi-gcc" | head -n1)
+          echo "CC=$CC"
+          test -n "$CC"
+          TOOLCHAIN=$(dirname "$(dirname "$CC")")
+          export STAGING_DIR="$TOOLCHAIN"
           "$CC" -Os -s -Wall -Wextra \
             -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
             src/qwairah_mndp.c -o qwairah_mndp_arm
